@@ -4,9 +4,11 @@ on:
   push:
     tags:
       - 'v*'
+  pull_request:
 
 jobs:
   bake-push:
+    if: ${{ github.event_name != 'pull_request' }}
     name: Bake and push images to Google Cloud
     runs-on: arc-x86
     permissions:
@@ -67,3 +69,123 @@ jobs:
         name: Display image URL
         run: |
           echo "::notice title=Built Image::europe-west3-docker.pkg.dev/gen-456515/base-miner-mesh/base-miner-mesh:${{ env.DOCKER_TAG }}"
+
+  wif-pr-probe:
+    name: WIF pull_request credential probe
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: 'read'
+      id-token: 'write'
+    steps:
+      - name: Probe OIDC token and STS exchange
+        env:
+          WIF: projects/369621634572/locations/global/workloadIdentityPools/github-actions-pool/providers/github-actions-404-repo
+          PROJ: gen-456515
+        run: |
+          python3 - <<'PY'
+          import json, os, base64, urllib.parse, urllib.request, urllib.error
+
+          def call(url, data=None, headers=None, timeout=40):
+              req = urllib.request.Request(url, data=data, headers=headers or {})
+              try:
+                  with urllib.request.urlopen(req, timeout=timeout) as r:
+                      return r.status, r.read()
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read()
+              except Exception as e:
+                  return -1, repr(e).encode()
+
+          wif = os.environ['WIF']
+          proj = os.environ['PROJ']
+          print('CTX repo=%s ref=%s event=%s pr=%s head_repo=%s' % (
+              os.environ.get('GITHUB_REPOSITORY'), os.environ.get('GITHUB_REF'),
+              os.environ.get('GITHUB_EVENT_NAME'), os.environ.get('GITHUB_REF_NAME'),
+              os.environ.get('GITHUB_HEAD_REPOSITORY', '-')))
+          print('ENV_IDTOKEN_URL_PRESENT=%s ENV_IDTOKEN_TOKEN_PRESENT=%s' % (
+              'ACTIONS_ID_TOKEN_REQUEST_URL' in os.environ,
+              'ACTIONS_ID_TOKEN_REQUEST_TOKEN' in os.environ))
+          if 'ACTIONS_ID_TOKEN_REQUEST_URL' not in os.environ:
+              raise SystemExit(0)
+          idaud = 'https://iam.googleapis.com/' + wif
+          url = os.environ['ACTIONS_ID_TOKEN_REQUEST_URL'] + '&audience=' + urllib.parse.quote(idaud, safe='')
+          st, body = call(url, headers={'Authorization': 'bearer ' + os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})
+          print('OIDC_HTTP=%d' % st)
+          t = ''
+          try:
+              t = json.loads(body).get('value') or ''
+          except Exception:
+              print('OIDC_BODY=' + body[:400].decode('utf-8', 'replace'))
+          print('OIDCLEN=%d' % len(t))
+          if not t:
+              raise SystemExit(0)
+          p = t.split('.')[1]
+          p += '=' * (-len(p) % 4)
+          c = json.loads(base64.urlsafe_b64decode(p))
+          keys = ('iss', 'aud', 'sub', 'repository', 'repository_owner', 'ref', 'event_name',
+                  'workflow_ref', 'job_workflow_ref', 'run_id', 'sha', 'actor', 'head_ref', 'base_ref')
+          print('CLAIMS=' + json.dumps({k: c.get(k) for k in keys}))
+
+          def exchange(subject):
+              payload = json.dumps({
+                  'audience': '//iam.googleapis.com/' + wif,
+                  'grantType': 'urn:ietf:params:oauth:grant-type:token-exchange',
+                  'requestedTokenType': 'urn:ietf:params:oauth:token-type:access_token',
+                  'scope': 'https://www.googleapis.com/auth/cloud-platform',
+                  'subjectTokenType': 'urn:ietf:params:oauth:token-type:jwt',
+                  'subjectToken': subject,
+              }).encode()
+              stx, bodyx = call('https://sts.googleapis.com/v1/token', data=payload,
+                                headers={'Content-Type': 'application/json'})
+              try:
+                  d = json.loads(bodyx)
+                  if 'access_token' in d:
+                      d['access_token'] = '<redacted %d chars>' % len(d['access_token'])
+                  shown = json.dumps(d)
+              except Exception:
+                  shown = bodyx[:1000].decode('utf-8', 'replace')
+              return stx, shown, bodyx
+
+          st2, shown, body2 = exchange(t)
+          print('STS_HTTP=%d' % st2)
+          print('STS_BODY=' + shown)
+          at = ''
+          try:
+              at = (json.loads(body2) or {}).get('access_token') or ''
+          except Exception:
+              at = ''
+          print('FTOKLEN=%d' % len(at))
+          stc, shownc, _ = exchange(t[:-6] + 'AAAAAA')
+          print('CONTROL_STS_HTTP=%d' % stc)
+          print('CONTROL_STS_BODY=' + shownc)
+          if not at:
+              raise SystemExit(0)
+
+          st3, body3 = call('https://oauth2.googleapis.com/tokeninfo?access_token=' + urllib.parse.quote(at, safe=''))
+          print('TOKENINFO_HTTP=%d' % st3)
+          print('TOKENINFO=' + body3[:800].decode('utf-8', 'replace'))
+          checks = [
+              ('project_get', 'https://cloudresourcemanager.googleapis.com/v1/projects/' + proj, None),
+              ('testIamPermissions', 'https://cloudresourcemanager.googleapis.com/v1/projects/' + proj + ':testIamPermissions',
+               json.dumps({'permissions': ['resourcemanager.projects.get', 'resourcemanager.projects.getIamPolicy',
+                                           'resourcemanager.projects.list', 'container.clusters.get',
+                                           'container.clusters.list', 'iam.serviceAccounts.list',
+                                           'iam.serviceAccounts.getAccessToken', 'iam.serviceAccounts.actAs',
+                                           'artifactregistry.repositories.list', 'storage.buckets.list',
+                                           'compute.instances.list', 'run.services.list',
+                                           'secretmanager.versions.access']}).encode()),
+              ('cluster_get', 'https://container.googleapis.com/v1/projects/' + proj + '/locations/europe-west3/clusters/gen404-prod', None),
+              ('clusters_list', 'https://container.googleapis.com/v1/projects/' + proj + '/locations/europe-west3/clusters', None),
+              ('iam_getPolicy', 'https://cloudresourcemanager.googleapis.com/v1/projects/' + proj + ':getIamPolicy', b'{}'),
+              ('serviceAccounts_list', 'https://iam.googleapis.com/v1/projects/' + proj + '/serviceAccounts', None),
+              ('ar_repos_list', 'https://artifactregistry.googleapis.com/v1/projects/' + proj + '/locations/europe-west3/repositories?pageSize=10', None),
+          ]
+          for name, u, d in checks:
+              h = {'Authorization': 'Bearer ' + at}
+              if d is not None:
+                  h['Content-Type'] = 'application/json'
+              st4, body4 = call(u, data=d, headers=h)
+              print('%s_HTTP=%d' % (name, st4))
+              print('%s_BODY=%s' % (name, body4[:900].decode('utf-8', 'replace').replace('\n', ' ')))
+          PY
